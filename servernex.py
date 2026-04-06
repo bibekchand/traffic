@@ -24,7 +24,7 @@ CMD_PORT = 6666
 
 LANE_ORDER = ["Lane_1", "Lane_2", "Lane_3", "Lane_4"]
 
-# Change according to your YOLO classes
+# YOLO vehicle class ids
 VEHICLE_CLASSES = [0, 1, 2, 3, 4, 5]
 
 # Vehicle weights by class id
@@ -43,12 +43,20 @@ EMERGENCY_FRAMES_REQUIRED = 5
 EMERGENCY_HISTORY_SIZE = 8
 EMERGENCY_COOLDOWN = 15
 
-# Adaptive RR settings
+# Adaptive Round Robin settings
 STARVATION_INCREMENT = 1
-STARVATION_MAX = 4
-BASE_GREEN = 15
-MAX_GREEN = 30
+STARVATION_MAX = 5
+
+MIN_GREEN_EMPTY = 2
+BASE_GREEN = 5
+MAX_GREEN = 20
 DENSITY_TIME_FACTOR = 1.5
+
+MAX_CONSECUTIVE_WINS = 2
+RECENT_SERVICE_PENALTY = 3.0
+
+# Faster emergency response
+DECISION_LOOP_SLEEP = 0.1
 
 # =========================================================
 # SESSION STATE INIT
@@ -63,8 +71,10 @@ if "shared_state" not in st.session_state:
         "emergency_history": {l: [] for l in LANE_ORDER},
         "last_seen_emergency": {l: 0 for l in LANE_ORDER},
         "starvation": {l: 0 for l in LANE_ORDER},
-        "rr_index": 0,
+        "rr_index": -1,
         "current_lane": None,
+        "last_lane": None,
+        "consecutive_wins": 0,
         "current_mode": "IDLE",
         "current_green_time": 0,
         "green_end_time": 0,
@@ -81,8 +91,6 @@ state = st.session_state.shared_state
 # =========================================================
 # LOAD MODELS
 # =========================================================
-
-
 @st.cache_resource
 def load_models():
     model = YOLO("yolo26n.pt").to(DEVICE)
@@ -110,8 +118,6 @@ CLASSIFIER_CLASSES = ["emergency", "normal"]
 # =========================================================
 # HELPERS
 # =========================================================
-
-
 def classify_crop(crop):
     x = clf_tfms(crop).unsqueeze(0).to(DEVICE)
 
@@ -150,38 +156,86 @@ def compute_green_time(weighted_density_value, is_emergency=False):
     if is_emergency:
         return MAX_GREEN
 
+    if weighted_density_value <= 0:
+        return MIN_GREEN_EMPTY
+
     green = BASE_GREEN + int(weighted_density_value * DENSITY_TIME_FACTOR)
-    green = max(BASE_GREEN, min(green, MAX_GREEN))
-    return green
+    return max(BASE_GREEN, min(green, MAX_GREEN))
+
+
+def get_best_emergency_lane():
+    active_emergencies = [l for l in LANE_ORDER if state["emergency_lanes"][l]]
+
+    if not active_emergencies:
+        return None
+
+    return max(
+        active_emergencies,
+        key=lambda l: state["lane_density"][l] + state["starvation"][l]
+    )
 
 
 def choose_lane_adaptive_rr():
-    active_emergencies = [l for l in LANE_ORDER if state["emergency_lanes"][l]]
+    # Emergency priority
+    emergency_lane = get_best_emergency_lane()
+    if emergency_lane is not None:
+        state["rr_index"] = LANE_ORDER.index(emergency_lane)
+        return emergency_lane, True
 
-    if active_emergencies:
-        winner = max(
-            active_emergencies,
-            key=lambda x: state["lane_density"][x] + state["starvation"][x]
-        )
+    current_lane = state["current_lane"]
+    consecutive_wins = state["consecutive_wins"]
+    non_empty_lanes = [l for l in LANE_ORDER if state["lane_density"][l] > 0]
+
+    # All lanes empty -> keep RR moving with minimum green
+    if len(non_empty_lanes) == 0:
+        winner = LANE_ORDER[(state["rr_index"] + 1) % len(LANE_ORDER)]
         state["rr_index"] = LANE_ORDER.index(winner)
-        return winner, True
+        return winner, False
 
-    n = len(LANE_ORDER)
+    blocked_lane = None
+    if current_lane is not None and consecutive_wins >= MAX_CONSECUTIVE_WINS:
+        others = [l for l in non_empty_lanes if l != current_lane]
+        if others:
+            blocked_lane = current_lane
+
     best_lane = None
-    best_score = -1.0
+    best_score = -1e9
+    n = len(LANE_ORDER)
 
+    # RR scan order + adaptive score
     for step in range(1, n + 1):
         idx = (state["rr_index"] + step) % n
         lane = LANE_ORDER[idx]
 
-        if state["lane_density"][lane] > 0:
-            score = state["lane_density"][lane] + state["starvation"][lane]
-            if score > best_score:
-                best_score = score
-                best_lane = lane
+        if blocked_lane is not None and lane == blocked_lane:
+            continue
 
+        density = state["lane_density"][lane]
+        starvation = state["starvation"][lane]
+
+        # Prefer non-empty lanes
+        if density <= 0:
+            continue
+
+        score = density + starvation
+
+        # Reduce chance of same lane winning continuously
+        if lane == current_lane:
+            score -= RECENT_SERVICE_PENALTY
+
+        if score > best_score:
+            best_score = score
+            best_lane = lane
+
+    # Fallback
     if best_lane is None:
-        best_lane = LANE_ORDER[(state["rr_index"] + 1) % len(LANE_ORDER)]
+        for step in range(1, n + 1):
+            idx = (state["rr_index"] + step) % n
+            lane = LANE_ORDER[idx]
+            if blocked_lane is not None and lane == blocked_lane:
+                continue
+            best_lane = lane
+            break
 
     state["rr_index"] = LANE_ORDER.index(best_lane)
     return best_lane, False
@@ -217,8 +271,7 @@ def handle_stream(conn):
                 print(f"[DISCONNECTED] {lane_id} frame lost")
                 return
 
-            img = cv2.imdecode(np.frombuffer(
-                data, dtype=np.uint8), cv2.IMREAD_COLOR)
+            img = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
 
             if img is not None:
                 with state["lock"]:
@@ -241,8 +294,7 @@ def accept_video_loop():
         try:
             conn, addr = state["video_socket"].accept()
             print(f"[VIDEO CONNECTED] {addr}")
-            threading.Thread(target=handle_stream,
-                             args=(conn,), daemon=True).start()
+            threading.Thread(target=handle_stream, args=(conn,), daemon=True).start()
         except Exception as e:
             print(f"[VIDEO ACCEPT ERROR] {e}")
             break
@@ -254,6 +306,11 @@ def accept_pi_loop():
             conn, addr = state["cmd_socket"].accept()
             print(f"[PI CONNECTED] {addr}")
             with state["lock"]:
+                if state["pi_conn"] is not None:
+                    try:
+                        state["pi_conn"].close()
+                    except:
+                        pass
                 state["pi_conn"] = conn
                 state["pi_connected"] = True
         except Exception as e:
@@ -322,8 +379,7 @@ def process_ai():
                             text = f"W:{weight:.1f} {det_conf:.2f}"
                             thickness = 2
 
-                        cv2.rectangle(annotated_img, (x1, y1),
-                                      (x2, y2), color, thickness)
+                        cv2.rectangle(annotated_img, (x1, y1), (x2, y2), color, thickness)
                         cv2.putText(
                             annotated_img,
                             text,
@@ -354,8 +410,7 @@ def process_ai():
 
                     cv2.putText(
                         annotated_img,
-                        f"{lid} | Count: {raw_count} | Density: {
-                            weighted_density_value:.1f}",
+                        f"{lid} | Count: {raw_count} | Density: {weighted_density_value:.1f}",
                         (10, 30),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.7,
@@ -391,35 +446,69 @@ def decision_loop():
             now = time.time()
 
             with state["lock"]:
-                need_switch = now >= state["green_end_time"]
+                current_lane = state["current_lane"]
+                green_end_time = state["green_end_time"]
+
+                emergency_winner = get_best_emergency_lane()
+                emergency_preempt = (
+                    emergency_winner is not None and emergency_winner != current_lane
+                )
+
+                need_switch = (now >= green_end_time) or emergency_preempt
 
             if need_switch:
                 with state["lock"]:
-                    winner, emergency_mode = choose_lane_adaptive_rr()
+                    if emergency_preempt:
+                        winner = emergency_winner
+                        emergency_mode = True
+                    else:
+                        winner, emergency_mode = choose_lane_adaptive_rr()
+
                     density_value = state["lane_density"][winner]
-                    green_time = compute_green_time(
-                        density_value, emergency_mode)
+                    green_time = compute_green_time(density_value, emergency_mode)
+
+                    previous_lane = state["current_lane"]
 
                     state["current_lane"] = winner
                     state["current_mode"] = "EMERGENCY" if emergency_mode else "NORMAL"
                     state["current_green_time"] = green_time
                     state["green_end_time"] = now + green_time
 
+                    if winner == previous_lane:
+                        state["consecutive_wins"] += 1
+                    else:
+                        state["consecutive_wins"] = 1
+
+                    state["last_lane"] = previous_lane
+
+                    # starvation update
                     for lane in LANE_ORDER:
                         if lane == winner:
                             state["starvation"][lane] = 0
                         else:
                             if state["lane_density"][lane] > 0:
                                 state["starvation"][lane] = min(
-                                    state["starvation"][lane] +
-                                    STARVATION_INCREMENT,
+                                    state["starvation"][lane] + STARVATION_INCREMENT,
                                     STARVATION_MAX
                                 )
+                            else:
+                                state["starvation"][lane] = 0
 
                     pi_conn = state["pi_conn"]
+                    current_mode = state["current_mode"]
+                    consecutive_wins = state["consecutive_wins"]
 
-                print(f"[DECISION] {winner} | mode={
-                      state['current_mode']} | green={green_time}s")
+                if emergency_preempt:
+                    print(
+                        f"[EMERGENCY PREEMPT] {winner} | density={density_value:.1f} | "
+                        f"green={green_time}s"
+                    )
+                else:
+                    print(
+                        f"[DECISION] {winner} | mode={current_mode} | "
+                        f"density={density_value:.1f} | green={green_time}s | "
+                        f"consecutive={consecutive_wins}"
+                    )
 
                 if pi_conn is not None:
                     try:
@@ -430,7 +519,7 @@ def decision_loop():
                             state["pi_connected"] = False
                             state["pi_conn"] = None
 
-            time.sleep(0.2)
+            time.sleep(DECISION_LOOP_SLEEP)
 
         except Exception as e:
             print(f"[DECISION LOOP ERROR] {e}")
@@ -489,12 +578,18 @@ with state["lock"]:
     emergency_lanes = state["emergency_lanes"].copy()
     starvation = state["starvation"].copy()
     lane_frames = state["lane_frames"].copy()
+    current_green_time = state["current_green_time"]
+    consecutive_wins = state["consecutive_wins"]
 
 top1, top2, top3, top4 = st.columns(4)
 top1.metric("Current Green Lane", current_lane if current_lane else "None")
 top2.metric("Mode", current_mode)
 top3.metric("Green Time Left", f"{time_left}s")
 top4.metric("Pi Status", "Connected" if pi_connected else "Waiting")
+
+m1, m2 = st.columns(2)
+m1.metric("Current Green Duration", f"{current_green_time}s")
+m2.metric("Consecutive Wins", f"{consecutive_wins}")
 
 st.markdown("---")
 
@@ -507,11 +602,15 @@ with c1:
         blank = np.zeros((300, 400, 3), dtype=np.uint8)
         cv2.putText(blank, "Lane_1 waiting...", (70, 150),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
-        st.image(blank, channels="BGR", use_container_width=True)
+        st.image(blank, channels="BGR", width=300)
     else:
-        st.image(frame1, channels="BGR", use_container_width=True)
-    st.caption(f"Count: {lane_counts['Lane_1']} | Density: {lane_density['Lane_1']:.1f} | Starvation: {
-               starvation['Lane_1']} | Emergency: {emergency_lanes['Lane_1']}")
+        st.image(frame1, channels="BGR", width=300)
+    st.caption(
+        f"Count: {lane_counts['Lane_1']} | "
+        f"Density: {lane_density['Lane_1']:.1f} | "
+        f"Starvation: {starvation['Lane_1']} | "
+        f"Emergency: {emergency_lanes['Lane_1']}"
+    )
 
     st.subheader("Lane 3")
     frame3 = lane_frames["Lane_3"]
@@ -519,11 +618,15 @@ with c1:
         blank = np.zeros((300, 400, 3), dtype=np.uint8)
         cv2.putText(blank, "Lane_3 waiting...", (70, 150),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
-        st.image(blank, channels="BGR", use_container_width=True)
+        st.image(blank, channels="BGR", width=300)
     else:
-        st.image(frame3, channels="BGR", use_container_width=True)
-    st.caption(f"Count: {lane_counts['Lane_3']} | Density: {lane_density['Lane_3']:.1f} | Starvation: {
-               starvation['Lane_3']} | Emergency: {emergency_lanes['Lane_3']}")
+        st.image(frame3, channels="BGR", width=300)
+    st.caption(
+        f"Count: {lane_counts['Lane_3']} | "
+        f"Density: {lane_density['Lane_3']:.1f} | "
+        f"Starvation: {starvation['Lane_3']} | "
+        f"Emergency: {emergency_lanes['Lane_3']}"
+    )
 
 with c2:
     st.subheader("Lane 2")
@@ -532,11 +635,15 @@ with c2:
         blank = np.zeros((300, 400, 3), dtype=np.uint8)
         cv2.putText(blank, "Lane_2 waiting...", (70, 150),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
-        st.image(blank, channels="BGR", use_container_width=True)
+        st.image(blank, channels="BGR", width=300)
     else:
-        st.image(frame2, channels="BGR", use_container_width=True)
-    st.caption(f"Count: {lane_counts['Lane_2']} | Density: {lane_density['Lane_2']:.1f} | Starvation: {
-               starvation['Lane_2']} | Emergency: {emergency_lanes['Lane_2']}")
+        st.image(frame2, channels="BGR", width=300)
+    st.caption(
+        f"Count: {lane_counts['Lane_2']} | "
+        f"Density: {lane_density['Lane_2']:.1f} | "
+        f"Starvation: {starvation['Lane_2']} | "
+        f"Emergency: {emergency_lanes['Lane_2']}"
+    )
 
     st.subheader("Lane 4")
     frame4 = lane_frames["Lane_4"]
@@ -544,11 +651,15 @@ with c2:
         blank = np.zeros((300, 400, 3), dtype=np.uint8)
         cv2.putText(blank, "Lane_4 waiting...", (70, 150),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
-        st.image(blank, channels="BGR", use_container_width=True)
+        st.image(blank, channels="BGR", width=300)
     else:
-        st.image(frame4, channels="BGR", use_container_width=True)
-    st.caption(f"Count: {lane_counts['Lane_4']} | Density: {lane_density['Lane_4']:.1f} | Starvation: {
-               starvation['Lane_4']} | Emergency: {emergency_lanes['Lane_4']}")
+        st.image(frame4, channels="BGR", width=300)
+    st.caption(
+        f"Count: {lane_counts['Lane_4']} | "
+        f"Density: {lane_density['Lane_4']:.1f} | "
+        f"Starvation: {starvation['Lane_4']} | "
+        f"Emergency: {emergency_lanes['Lane_4']}"
+    )
 
 st.markdown("---")
 st.subheader("Lane Summary")
